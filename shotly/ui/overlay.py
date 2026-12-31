@@ -150,7 +150,10 @@ class Overlay(QWidget):
         self._hover_hwnd = None
 
         self.shapes = []
-        self._history = History()
+        # Рамка выделения приходит через провайдер, чтобы снимок захватывал её
+        # вместе с фигурами: Ctrl+Z должен отменять не только рисование, но и
+        # перенос или растягивание рамки.
+        self._history = History(lambda: (self.selection, self._has_selection))
         # Аннотации живут отдельным прозрачным слоем поверх снимка: только так
         # ластик может вычистить кусок нарисованного, не трогая сам кадр.
         self._layer = None
@@ -465,6 +468,9 @@ class Overlay(QWidget):
 
         handle = self._handle_at(pos)
         if handle:
+            # Запоминаем рамку до растяжки: Ctrl+Z должен вернуть выделению
+            # прежний размер, а не только отменить фигуру.
+            self._history.push(self.shapes)
             self._mode = _RESIZING
             self._handle = handle
             self._resize_from = QRect(self._sel_norm())
@@ -496,6 +502,9 @@ class Overlay(QWidget):
 
         sel = self._sel_norm()
         if self._has_selection and sel.contains(pos):
+            # Запоминаем рамку до переноса: Ctrl+Z должен вернуть выделению
+            # прежние место и размер.
+            self._history.push(self.shapes)
             self._mode = _MOVING
             self._grab_offset = pos - sel.topLeft()
             self._hide_panels()
@@ -1198,14 +1207,18 @@ class Overlay(QWidget):
         if self._editor is not None:
             self._cancel_text()
             return
-        if self._history.undo(self.shapes):
+        result = self._history.undo(self.shapes)
+        if result is not None:
+            self._apply_selection(*result)
             self.update()
         self._after_history()
 
     def redo(self):
         """Повтор доступен, пока не сделано новое изменение: любое действие
         обрывает ветку отменённого — так везде, и так понятнее."""
-        if self._history.redo(self.shapes):
+        result = self._history.redo(self.shapes)
+        if result is not None:
+            self._apply_selection(*result)
             self.update()
         self._after_history()
 
@@ -1218,6 +1231,26 @@ class Overlay(QWidget):
         if self._picked is not None and self._picked not in self.shapes:
             self._picked = None
         self._sync_history()
+
+    def _apply_selection(self, rect, has_selection):
+        """Восстановить рамку выделения из снимка и обновить панели.
+
+        Рамка — такая же правка, как и фигура, поэтому undo/redo возвращает
+        её вместе с фигурами. Если рамка не менялась (отменяем фигуру), панели
+        не трогаем — иначе они скакали бы на каждом Ctrl+Z. Панели цепляются к
+        рамке: есть выделение — показываем, нет — убираем.
+        """
+        has = bool(has_selection) and not rect.isEmpty()
+        new = QRect(rect) if has else QRect()
+        if has == self._has_selection and new == self.selection:
+            return
+        self.selection = new
+        self._has_selection = has
+        if has:
+            self._show_panels()
+        else:
+            self._hide_panels()
+            self._update_hover(self._cursor_pos)
 
     def clear_all(self):
         """Убирает всё нарисованное. Нужна, чтобы выделить новую область: клик
